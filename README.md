@@ -1,5 +1,7 @@
 # PromptGit
 
+![PromptGit screenshot: repository list for a group, with create bare repo, descriptions, last activity and ZIP downloads](docs/PromptGit.png)
+
 ## General description
 So .. I'm hosting a range of Git repositories on my own server, and needed a proper web-based frontend. I suppose there are quite a few available, but I wanted something that was adapted to my specific needs. 
 
