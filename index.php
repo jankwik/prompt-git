@@ -8,8 +8,11 @@ $reposDir  = '<git-repositories>'; // Path to folder containing Git bare repos
 $gitBinary = '/usr/bin/git';                     // Path to git binary (`which git`)
 $sshUser   = '<user@server>';             // Optional SSH username for clone URL (or '' to omit)
 $pageTitle = 'PromptGit';
-$faviconFile = 'icons/git-logo.png';            // Browser tab icon (.png, .ico or .svg), or '' for none
+$faviconFile = 'icons/git-logo.png';             // Browser tab icon (.png, .ico or .svg), or '' for none
 $logoFile  = 'icons/git-logo.png';               // Logo next to the title (official logomark from git-scm.com/community/logos), or '' for none
+$commitName  = '<user full name>';                 // Author of commits made here (adding README/LICENCE), or '' for the logged-in user name. Also put in licence templates
+$commitEmail = '<user e-mail address>';              // E-mail for those commits, or '' for <user>@<this web server>. Also put in licence templates
+$recentPushCount = 15;                           // Number of entries under "Recent Pushes" on the front page
 // ============================================================================
 
 if (session_status() !== PHP_SESSION_ACTIVE) {
@@ -1372,6 +1375,133 @@ function isSafeSegment(string $seg): bool {
     return $seg !== '' && $seg !== '.' && $seg !== '..' && !str_contains($seg, '/') && !str_contains($seg, '\\') && (bool) preg_match('/^[a-zA-Z0-9._-]+$/', $seg);
 }
 
+// Files that can be added from the web: name => pattern for root files that count as "already there"
+const ADDABLE_FILES = [
+    'README.md'  => '/^readme(\.(md|markdown|txt|rst))?$/i',
+    'LICENCE.md' => '/^(licen[cs]e|copying)(\.(md|markdown|txt|rst))?$/i',
+];
+
+// Licence templates for LICENCE.md: label => file in licences/ (standard texts; the GNU ones must stay unmodified)
+const LICENCE_TEMPLATES = [
+    'MIT'                       => 'mit.txt',
+    'BSD 2-Clause (simplified)' => 'bsd-2-clause.txt',
+    'BSD 3-Clause (new)'        => 'bsd-3-clause.txt',
+    'BSD 4-Clause (original)'   => 'bsd-4-clause.txt',
+    'Apache 2.0'                => 'apache-2.0.txt',
+    'GPL 3.0'                   => 'gpl-3.0.md',
+    'LGPL 3.0'                  => 'lgpl-3.0.md',
+];
+
+// Helper: Licence templates as label => text, with the year and $commitName / $commitEmail (if set) filled in
+function getLicenceTexts(): array {
+    global $commitName, $commitEmail;
+    $holder = $commitName !== '' && $commitEmail !== '' ? $commitName . ' <' . $commitEmail . '>' : $commitName . $commitEmail;
+    $year   = date('Y');
+    $texts  = [];
+    foreach (LICENCE_TEMPLATES as $label => $file) {
+        $text = @file_get_contents(__DIR__ . '/licences/' . $file);
+        if ($text === false) {
+            continue;
+        }
+        if (str_contains($text, '[year]')) { // MIT and BSD
+            $text = strtr($text, ['[year]' => $year] + ($holder !== '' ? ['[name]' => $holder, '[organization]' => $commitName !== '' ? $commitName : $holder] : []));
+        } elseif ($holder !== '' && $file === 'apache-2.0.txt') {
+            $text = strtr($text, ['[yyyy]' => $year, '[name of copyright owner]' => $holder]);
+        } elseif ($holder !== '') {
+            // The GNU licence texts may not be changed, so the copyright line goes above them
+            $text = 'Copyright (C) ' . $year . ' ' . $holder . "\n\n---\n\n" . $text;
+        }
+        $texts[$label] = $text;
+    }
+    return $texts;
+}
+
+// Helper: Run git with data on stdin and extra environment variables. Returns [ok, stdout, stderr].
+function gitInput(string $repoPath, array $args, string $input = '', array $env = []): array {
+    global $gitBinary;
+    // stdin and stderr are temp files, so large input or output cannot deadlock on full pipes
+    $in  = tmpfile();
+    $err = tmpfile();
+    if ($in === false || $err === false) {
+        return [false, '', 'could not create a temporary file'];
+    }
+    fwrite($in, $input);
+    rewind($in);
+    $proc = @proc_open(array_merge([$gitBinary, '--git-dir=' . $repoPath], $args), [0 => $in, 1 => ['pipe', 'w'], 2 => $err], $pipes, null, $env + getenv());
+    if (!is_resource($proc)) {
+        return [false, '', 'could not run git'];
+    }
+    $out = (string) stream_get_contents($pipes[1]);
+    fclose($pipes[1]);
+    $ok = proc_close($proc) === 0;
+    rewind($err);
+    return [$ok, $out, trim((string) stream_get_contents($err))];
+}
+
+// Helper: Branch that HEAD names, whether or not it has any commits yet
+function getHeadBranch(string $repoPath): string {
+    $head = trim(git($repoPath, 'symbolic-ref --short HEAD'));
+    return $head !== '' ? $head : 'master';
+}
+
+// Helper: ADDABLE_FILES names with no counterpart in the root of a branch (all of them if it has no commits)
+function getMissingFiles(string $repoPath, string $branch): array {
+    $names = explode("\0", git($repoPath, 'ls-tree -z --name-only ' . escapeshellarg('refs/heads/' . $branch)));
+    return array_values(array_filter(array_keys(ADDABLE_FILES), static fn($f) => !preg_grep(ADDABLE_FILES[$f], $names)));
+}
+
+// Helper: [name, e-mail] used for commits made from the web
+function getCommitIdentity(): array {
+    global $commitName, $commitEmail, $pageTitle;
+    $user = (string) ($_SERVER['REMOTE_USER'] ?? $_SERVER['REDIRECT_REMOTE_USER'] ?? $_SERVER['PHP_AUTH_USER'] ?? '');
+    $user = $user !== '' ? $user : $pageTitle;
+    $host = (string) ($_SERVER['SERVER_NAME'] ?? '');
+    return [
+        $commitName !== '' ? $commitName : $user,
+        $commitEmail !== '' ? $commitEmail : $user . '@' . ($host !== '' ? $host : 'localhost'),
+    ];
+}
+
+// Commit new root files (name => content) to a branch of a bare repo, creating the branch if it has no commits.
+// Returns '' on success, else an error message.
+function commitNewFiles(string $repoPath, string $branch, array $files, string $message): string {
+    $refName = 'refs/heads/' . $branch;
+    $parent  = trim(git($repoPath, 'rev-parse --verify -q ' . escapeshellarg($refName . '^{commit}')));
+
+    $tree = '';
+    if ($parent !== '') {
+        [$ok, $tree, $err] = gitInput($repoPath, ['ls-tree', '-z', $parent]);
+        if (!$ok) {
+            return $err;
+        }
+    }
+    foreach ($files as $name => $content) {
+        [$ok, $blob, $err] = gitInput($repoPath, ['hash-object', '-w', '--stdin'], $content);
+        if (!$ok) {
+            return $err;
+        }
+        $tree .= '100644 blob ' . trim($blob) . "\t" . $name . "\0";
+    }
+    [$ok, $treeHash, $err] = gitInput($repoPath, ['mktree', '-z'], $tree);
+    if (!$ok) {
+        return $err;
+    }
+
+    [$name, $email] = getCommitIdentity();
+    $env = ['GIT_AUTHOR_NAME' => $name, 'GIT_AUTHOR_EMAIL' => $email, 'GIT_COMMITTER_NAME' => $name, 'GIT_COMMITTER_EMAIL' => $email];
+    $args = ['commit-tree', trim($treeHash)];
+    if ($parent !== '') {
+        array_push($args, '-p', $parent);
+    }
+    [$ok, $commit, $err] = gitInput($repoPath, $args, $message . "\n", $env);
+    if (!$ok) {
+        return $err;
+    }
+    // Only move the branch if it is still where we read it ('' = must not exist), so a simultaneous push is never lost
+    [$ok, , $err] = gitInput($repoPath, ['update-ref', '-m', 'commit (web)', $refName, trim($commit), $parent], '', $env);
+    return $ok ? '' : ($err !== '' ? $err : 'could not update the branch');
+}
+
 // Discover groups (top-level non-repo directories) under $reposDir
 function getGroups(string $dir): array {
     $realBase = realpath($dir);
@@ -1458,12 +1588,46 @@ function getRepos(string $dir): array {
     return $repos;
 }
 
+// Most recently pushed branches across all repositories, newest first (one entry per branch: its latest push).
+// Bare repositories keep no push log by default, but a push rewrites the branch's ref file, so its modification
+// time is used. Branches without such a file (packed by "git gc") fall back to the date of their latest commit.
+function getRecentPushes(array $repos, int $limit): array {
+    $pushes = [];
+    foreach ($repos as $r) {
+        if ($r['updated'] === 'Empty') {
+            continue;
+        }
+        $out = git($r['path'], 'for-each-ref --format=' . escapeshellarg('%(refname:lstrip=2)%00%(objectname)%00%(committerdate:unix)%00%(authorname)%00%(contents:subject)') . ' refs/heads/');
+        foreach (explode("\n", trim($out, "\n")) as $line) {
+            $f = explode("\0", $line, 5);
+            if (count($f) !== 5) {
+                continue;
+            }
+            [$branch, $hash, $commitTime, $author, $subject] = $f;
+            $refFile = $r['path'] . '/refs/heads/' . $branch;
+            $mtime = is_file($refFile) ? @filemtime($refFile) : false;
+            $pushes[] = [
+                'repo'    => $r,
+                'branch'  => $branch,
+                'hash'    => $hash,
+                'time'    => $mtime !== false ? $mtime : (int) $commitTime,
+                'author'  => $author,
+                'subject' => $subject,
+            ];
+        }
+    }
+    usort($pushes, static fn($a, $b) => $b['time'] <=> $a['time']);
+    return array_slice($pushes, 0, $limit);
+}
+
 $repos = getRepos($reposDir);
 $topGroups = getGroups($reposDir);
-$flashMessage = '';
+// A message left by a POST that ended in a redirect
+$flashMessage = (string) ($_SESSION['flash'] ?? '');
 $flashError = false;
+unset($_SESSION['flash']);
 
-// Handle POST actions: create_group | rename_group | create_repo | update_description
+// Handle POST actions: create_group | rename_group | create_repo | update_description | add_files
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $csrf = (string) ($_POST['csrf_token'] ?? '');
     $postAction = (string) ($_POST['action'] ?? '');
@@ -1562,10 +1726,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if ($initialDesc !== '') {
                         @file_put_contents($newRepoPath . '/description', $initialDesc . "\n", LOCK_EX);
                     }
-                    $repos = getRepos($reposDir);
-                    $topGroups = getGroups($reposDir);
                     $createdKey = $targetGroup !== '' ? ($targetGroup . '/' . $repoFolderName) : $repoFolderName;
-                    $flashMessage = 'Created bare repository "' . $createdKey . '".';
+                    // Go to the new repository, which shows how to get started
+                    $_SESSION['flash'] = 'Created bare repository "' . $createdKey . '".';
+                    header('Location: ?' . http_build_query(['r' => $createdKey]), true, 303);
+                    exit;
                 }
             }
         }
@@ -1587,13 +1752,48 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flashMessage = 'Updated description for ' . $targetRepoKey . '.';
             }
         }
+    } elseif ($postAction === 'add_files') {
+        $targetRepoKey = normalizeRepoKey((string) ($_POST['repo'] ?? ''));
+        $branch        = (string) ($_POST['branch'] ?? '');
+        $chosen        = array_values(array_intersect(array_keys(ADDABLE_FILES), array_map('strval', (array) ($_POST['add'] ?? []))));
+        $contents      = (array) ($_POST['content'] ?? []);
+        $message       = trim(str_replace(["\r\n", "\r"], "\n", (string) ($_POST['message'] ?? '')));
+        $flashError    = true;
+
+        if ($targetRepoKey === '' || !isset($repos[$targetRepoKey])) {
+            $flashMessage = 'Repository not found.';
+        } elseif (empty($chosen)) {
+            $flashMessage = 'Select at least one file to add.';
+        } else {
+            $targetPath = $repos[$targetRepoKey]['path'];
+            $heads = array_filter(explode("\n", trim(git($targetPath, 'for-each-ref --format="%(refname:lstrip=2)" refs/heads/'))));
+            $existing = array_diff($chosen, getMissingFiles($targetPath, $branch));
+            if (!in_array($branch, $heads, true) && !(empty($heads) && $branch === getHeadBranch($targetPath))) {
+                $flashMessage = 'Branch "' . $branch . '" does not exist.';
+            } elseif (!empty($existing)) {
+                $flashMessage = 'Nothing was committed: the branch already has a ' . implode(' and a ', array_map(static fn($f) => pathinfo($f, PATHINFO_FILENAME), $existing)) . ' file.';
+            } else {
+                $files = [];
+                foreach ($chosen as $f) {
+                    $text = rtrim(str_replace(["\r\n", "\r"], "\n", (string) ($contents[$f] ?? '')));
+                    $files[$f] = $text === '' ? '' : $text . "\n";
+                }
+                $error = commitNewFiles($targetPath, $branch, $files, $message !== '' ? $message : 'Add ' . implode(' and ', $chosen));
+                if ($error === '') {
+                    $_SESSION['flash'] = 'Committed ' . implode(' and ', $chosen) . ' to ' . $branch . '.';
+                    header('Location: ?' . http_build_query(['r' => $targetRepoKey, 'ref' => $branch]), true, 303);
+                    exit;
+                }
+                $flashMessage = 'Could not commit: ' . $error;
+            }
+        }
     }
 }
 
 // Parse request parameters
 $repoKey     = isset($_GET['r']) ? normalizeRepoKey((string) $_GET['r']) : '';
 $groupFilter = isset($_GET['g']) ? trim((string) $_GET['g']) : '';
-$action      = $_GET['a'] ?? 'tree'; // tree | blob | commits | file_commits | commit | zip
+$action      = $_GET['a'] ?? 'tree'; // tree | blob | commits | file_commits | commit | zip | addfiles
 $ref         = preg_replace('/[^a-zA-Z0-9._\/\-]/', '', (string) ($_GET['ref'] ?? ''));
 $path        = trim(str_replace('..', '', (string) ($_GET['p'] ?? '')), '/');
 $hash        = preg_replace('/[^a-f0-9]/', '', (string) ($_GET['h'] ?? ''));
@@ -1634,6 +1834,10 @@ if ($repo !== null) {
         }
     }
 }
+$isEmptyRepo = $repo !== null && empty($branches) && empty($tags);
+// Branch that new files can be committed to: the selected one, or the future default branch of an empty repository
+$addBranch    = $repo === null ? '' : (empty($branches) ? getHeadBranch($repo['path']) : (in_array($ref, $branches, true) ? $ref : ''));
+$missingFiles = $addBranch !== '' && ($action === 'tree' || $action === 'addfiles') ? getMissingFiles($repo['path'], $addBranch) : [];
 
 function url(array $params): string {
     return '?' . http_build_query(array_filter($params, static fn($v) => $v !== '' && $v !== null));
@@ -2024,6 +2228,27 @@ if ($repo) {
     $userPrefix = $sshUser;
     $cloneUrl = 'ssh://' . $userPrefix . ':' . $repo['path'];
 }
+// Shown on screen with $sshUser and $reposDir replaced by "...", e.g. "ssh://.../group/repo.git".
+// The copy button still copies the full $cloneUrl.
+$cloneUrlDisplay = $cloneUrl;
+if ($repo) {
+    $base = rtrim($reposDir, '/');
+    if (str_starts_with($repo['path'], $base . '/')) {
+        $cloneUrlDisplay = 'ssh://...' . substr($repo['path'], strlen($base));
+    }
+}
+
+// Helper: Titled block of shell commands with a copy button
+function renderCommands(string $title, string $commands): string {
+    return '<div class="cmd-block"><div class="cmd-head"><h3>' . h($title) . '</h3>'
+        . '<button type="button" class="copy-btn" data-copy="' . h($commands . "\n") . '">Copy</button></div>'
+        . '<pre class="code">' . h($commands) . '</pre></div>';
+}
+
+// Helper: Quote a word for the shell only when it needs it
+function shellWord(string $s): string {
+    return preg_match('~^[a-zA-Z0-9@%+=:,./_-]+$~', $s) ? $s : "'" . str_replace("'", "'\\''", $s) . "'";
+}
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -2213,6 +2438,23 @@ if ($repo) {
   .split-diff .sd-del .dw { background: var(--del-word); border-radius: 2px; }
   .split-diff .sd-empty { background: var(--empty-bg); }
   .split-diff tr.sd-hunk td { background: var(--hunk-bg); color: var(--hunk-fg); padding: 4px 10px; }
+  .box-body { padding: 14px; }
+  .box-body > p { margin: 0 0 14px 0; }
+  .cmd-block { border: 1px solid var(--border); border-radius: 6px; overflow: hidden; margin-bottom: 14px; }
+  .cmd-block:last-child { margin-bottom: 0; }
+  .cmd-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 7px 12px; border-bottom: 1px solid var(--border); }
+  .cmd-head h3 { margin: 0; font-size: 0.88rem; font-weight: 600; }
+  .cmd-block pre.code { background: var(--bg); padding: 10px 12px; }
+  .add-file { margin-bottom: 14px; }
+  .add-file label { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 6px; font-weight: 600; cursor: pointer; }
+  .add-file select { margin: 0 0 6px 10px; }
+  .add-file textarea { display: block; width: 100%; resize: vertical; line-height: 1.45; }
+  .home-layout { display: grid; grid-template-columns: minmax(0, 11fr) minmax(0, 9fr); gap: 20px; align-items: start; }
+  .home-layout h2 { margin: 0 0 10px 0; font-size: 1rem; font-weight: 600; }
+  .push-table td { vertical-align: top; overflow-wrap: anywhere; }
+  @media (max-width: 1240px) {
+    .home-layout { grid-template-columns: minmax(0, 1fr); }
+  }
   @media (max-width: 900px) {
     .commit-layout { grid-template-columns: minmax(0, 1fr); }
     .commit-files { position: static; max-height: 40vh; }
@@ -2281,7 +2523,7 @@ if ($repo) {
   <div class="header-row header-row-ref">
     <?php if ($repo): ?>
       <div class="clone-box mono">
-        <span id="clone-url"><?= h($cloneUrl) ?></span>
+        <span id="clone-url" data-url="<?= h($cloneUrl) ?>"><?= h($cloneUrlDisplay) ?></span>
         <button type="button" class="copy-btn" id="copy-btn" onclick="copyCloneUrl()" title="Copy SSH URL">
           <svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z"></path><path d="M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"></path></svg>
           <span id="copy-label">Copy</span>
@@ -2293,7 +2535,8 @@ if ($repo) {
   </div>
 </header>
 
-<div class="container<?= $action === 'commit' ? ' wide' : '' ?>">
+<?php $isHome = $action !== 'search' && !$repo && $activeGroup === null; ?>
+<div class="container<?= $action === 'commit' || $isHome ? ' wide' : '' ?>">
 
 <?php if ($flashMessage !== ''): ?>
   <div class="notice<?= $flashError ? ' error' : '' ?>"><?= h($flashMessage) ?></div>
@@ -2421,7 +2664,7 @@ if ($repo) {
     <?php endforeach; ?>
   <?php endif; ?>
 
-<?php elseif (!$repo && $activeGroup === null): ?>
+<?php elseif ($isHome): ?>
   <div class="create-grid">
     <form method="post" class="create-card">
       <input type="hidden" name="csrf_token" value="<?= h((string) $_SESSION['csrf_token']) ?>">
@@ -2453,9 +2696,12 @@ if ($repo) {
     </form>
   </div>
 
+  <div class="home-layout">
+  <section>
+  <h2>Repository Groups</h2>
   <table data-sortable="groups">
     <thead>
-      <tr><th data-sort-type="text">Group</th><th style="width:130px;" data-sort-type="num">Repositories</th><th style="width:190px;" data-sort-type="date">Last Activity</th><th style="width:70px;">ZIP</th><th style="width:300px;">Rename</th></tr>
+      <tr><th data-sort-type="text">Group</th><th style="width:125px;" data-sort-type="num">Repositories</th><th style="width:190px;" data-sort-type="date">Last Activity</th><th style="width:75px;">ZIP</th><th style="width:240px;">Rename</th></tr>
     </thead>
     <tbody>
       <?php foreach ($groupBuckets as $gName => $gRepos): ?>
@@ -2492,6 +2738,37 @@ if ($repo) {
       <?php endforeach; ?>
     </tbody>
   </table>
+  </section>
+
+  <section>
+  <h2>Recent Pushes</h2>
+  <table class="push-table">
+    <thead>
+      <tr><th style="width:118px;">Pushed</th><th>Repository</th><th>Latest Commit</th></tr>
+    </thead>
+    <tbody>
+      <?php $recentPushes = getRecentPushes($repos, $recentPushCount); ?>
+      <?php if (empty($recentPushes)): ?>
+        <tr><td colspan="3" class="muted">Nothing has been pushed yet.</td></tr>
+      <?php endif; ?>
+      <?php foreach ($recentPushes as $push): ?>
+        <?php $pushRepo = $push['repo']['key']; ?>
+        <tr>
+          <td class="muted mono"><?= h(date('Y-m-d H:i:s', $push['time'])) ?></td>
+          <td>
+            <strong><a href="<?= h(url(['r' => $pushRepo])) ?>"><?= h($pushRepo) ?></a></strong><br>
+            <a class="muted mono" href="<?= h(url(['r' => $pushRepo, 'a' => 'commits', 'ref' => $push['branch']])) ?>" title="Commits on this branch"><?= h($push['branch']) ?></a>
+          </td>
+          <td>
+            <a href="<?= h(url(['r' => $pushRepo, 'a' => 'commit', 'ref' => $push['branch'], 'h' => $push['hash']])) ?>"><?= h($push['subject'] !== '' ? $push['subject'] : substr($push['hash'], 0, 7)) ?></a><br>
+            <span class="muted"><?= h($push['author']) ?></span>
+          </td>
+        </tr>
+      <?php endforeach; ?>
+    </tbody>
+  </table>
+  </section>
+  </div>
 
 <?php elseif (!$repo && $activeGroup !== null): ?>
   <?php $gRepos = $groupBuckets[$activeGroup] ?? []; ?>
@@ -2555,6 +2832,7 @@ if ($repo) {
 
 <?php else: ?>
   <div class="nav-tabs">
+    <?php if (!$isEmptyRepo): ?>
     <form method="get" style="margin:0;">
       <input type="hidden" name="r" value="<?= h($repo['key']) ?>">
       <input type="hidden" name="a" value="<?= h($action === 'commit' ? 'commits' : $action) ?>">
@@ -2576,6 +2854,7 @@ if ($repo) {
         <?php endif; ?>
       </select>
     </form>
+    <?php endif; ?>
 
     <a href="<?= h(url(['r' => $repo['key'], 'a' => 'tree', 'ref' => $ref])) ?>" class="<?= ($action === 'tree' || $action === 'blob') ? 'active' : '' ?>">Files</a>
     <?php
@@ -2591,12 +2870,83 @@ if ($repo) {
     ?>
     <a href="<?= h($commitsHref) ?>" class="<?= ($action === 'commits' || $action === 'file_commits' || $action === 'commit') ? 'active' : '' ?>">Commits</a>
 
-    <div class="nav-spacer">
+    <?php if (!$isEmptyRepo): ?>
+    <div class="nav-spacer create-row">
+      <?php if ($action === 'tree' && $path === '' && !empty($missingFiles)): ?>
+        <a class="btn-save" href="<?= h(url(['r' => $repo['key'], 'a' => 'addfiles', 'ref' => $addBranch])) ?>">Add <?= h(implode(' / ', $missingFiles)) ?></a>
+      <?php endif; ?>
       <a class="btn-zip" href="<?= h(url(['r' => $repo['key'], 'a' => 'zip', 'ref' => $ref])) ?>">Download ZIP</a>
     </div>
+    <?php endif; ?>
   </div>
 
-  <?php if ($action === 'tree'): ?>
+  <?php if ($action === 'addfiles' || ($action === 'tree' && $isEmptyRepo)): ?>
+    <?php
+      $plainName = preg_replace('/\.git$/i', '', $repo['name']);
+      $licenceTexts = in_array('LICENCE.md', $missingFiles, true) ? getLicenceTexts() : [];
+      $posted    = $_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'add_files'; // failed attempt: keep what was typed
+    ?>
+    <?php if ($isEmptyRepo): ?>
+      <div class="box">
+        <div class="box-header">This repository is empty – get started</div>
+        <div class="box-body">
+          <p class="muted">Use one of these from a command line, or add the first files directly below.</p>
+          <?php
+            $b = shellWord($addBranch);
+            $u = shellWord($cloneUrl);
+            echo renderCommands('Clone this repository', 'git clone ' . $u);
+            echo renderCommands('Create a new project', "git clone " . $u . "\ncd " . shellWord($plainName) . "\necho " . shellWord('# ' . $plainName) . " > README.md\ngit add README.md\ngit commit -m \"First commit\"\ngit push -u origin " . $b);
+            echo renderCommands('Turn an existing folder into a repository', "cd existing-folder\ngit init\ngit add .\ngit commit -m \"First commit\"\ngit branch -M " . $b . "\ngit remote add origin " . $u . "\ngit push -u origin " . $b);
+            echo renderCommands('Push an existing repository', "cd existing-repository\ngit remote add origin " . $u . "\ngit push -u origin --all\ngit push origin --tags");
+          ?>
+        </div>
+      </div>
+    <?php endif; ?>
+
+    <?php if ($addBranch === ''): ?>
+      <p class="muted">Files can only be added to a branch. Select a branch above.</p>
+    <?php elseif (empty($missingFiles)): ?>
+      <p class="muted">The branch <?= h($addBranch) ?> already has both a README and a licence file.</p>
+    <?php else: ?>
+      <form method="post" class="box" action="<?= h(url(['r' => $repo['key'], 'a' => 'addfiles', 'ref' => $isEmptyRepo ? '' : $addBranch])) ?>">
+        <input type="hidden" name="csrf_token" value="<?= h((string) $_SESSION['csrf_token']) ?>">
+        <input type="hidden" name="action" value="add_files">
+        <input type="hidden" name="repo" value="<?= h($repo['key']) ?>">
+        <input type="hidden" name="branch" value="<?= h($addBranch) ?>">
+        <div class="box-header">Add <?= h(implode(' and/or ', $missingFiles)) ?></div>
+        <div class="box-body">
+          <?php foreach ($missingFiles as $i => $f): ?>
+            <?php
+              $checked = $posted ? in_array($f, (array) ($_POST['add'] ?? []), true) : $i === 0;
+              $text = $posted
+                  ? (string) (((array) ($_POST['content'] ?? []))[$f] ?? '')
+                  : ($f === 'README.md' ? '# ' . $plainName . "\n" . ($repo['description'] !== '' ? "\n" . $repo['description'] . "\n" : '') : '');
+            ?>
+            <div class="add-file">
+              <label><input type="checkbox" name="add[]" value="<?= h($f) ?>"<?= $checked ? ' checked' : '' ?>> <span class="mono"><?= h($f) ?></span></label>
+              <?php if ($f === 'LICENCE.md' && !empty($licenceTexts)): ?>
+                <select name="licence" id="licence-select" aria-label="Licence template">
+                  <option value="">Blank file</option>
+                  <?php foreach (array_keys($licenceTexts) as $l): ?>
+                    <option value="<?= h($l) ?>"<?= $posted && ($_POST['licence'] ?? '') === $l ? ' selected' : '' ?>><?= h($l) ?></option>
+                  <?php endforeach; ?>
+                </select>
+                <script type="application/json" id="licence-texts"><?= json_encode($licenceTexts, JSON_HEX_TAG | JSON_HEX_AMP | JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE) ?></script>
+              <?php endif; ?>
+              <textarea name="content[<?= h($f) ?>]" class="input-field mono" rows="8" spellcheck="false" aria-label="Contents of <?= h($f) ?>"<?= $f === 'LICENCE.md' ? ' placeholder="Choose a template above, or paste the licence text here..."' : '' ?>>
+<?= h($text) ?></textarea>
+            </div>
+          <?php endforeach; ?>
+          <div class="create-row">
+            <input type="text" name="message" class="input-field" placeholder="Commit message (optional)" aria-label="Commit message" value="<?= $posted ? h((string) ($_POST['message'] ?? '')) : '' ?>">
+            <button type="submit" class="btn-primary">Commit to <?= h($addBranch) ?></button>
+          </div>
+          <p class="muted" style="margin:8px 0 0 0;">Committed as <?= h(implode(' <', getCommitIdentity()) . '>') ?>.</p>
+        </div>
+      </form>
+    <?php endif; ?>
+
+  <?php elseif ($action === 'tree'): ?>
     <?php
       $target = $path === '' ? $ref : $ref . ':' . $path;
       $rawTree = trim(git($repo['path'], 'ls-tree -l ' . escapeshellarg($target)));
@@ -3119,11 +3469,34 @@ document.querySelectorAll('table[data-sortable]').forEach(setupSortable);
   sync();
 })();
 
-function copyCloneUrl() {
-  const text = document.getElementById('clone-url').textContent;
-  const btn = document.getElementById('copy-btn');
-  const label = document.getElementById('copy-label');
+// Add-files form: typing in a file's text box selects that file
+document.querySelectorAll('.add-file').forEach(el => {
+  el.querySelector('textarea').addEventListener('input', () => { el.querySelector('input[type=checkbox]').checked = true; });
+});
 
+// Licence drop-down: fill the text box from the chosen template, asking first if it would discard edits
+(function () {
+  const select = document.getElementById('licence-select');
+  if (!select) { return; }
+  const texts = JSON.parse(document.getElementById('licence-texts').textContent);
+  const box = select.closest('.add-file');
+  const area = box.querySelector('textarea');
+  let current = select.value;
+  select.addEventListener('change', () => {
+    const edited = area.value.trim() !== '' && area.value.trim() !== (texts[current] || '').trim();
+    if (edited && !confirm('Replace the licence text you have edited?')) {
+      select.value = current;
+      return;
+    }
+    current = select.value;
+    area.value = texts[current] || '';
+    area.scrollTop = 0;
+    if (current !== '') { box.querySelector('input[type=checkbox]').checked = true; }
+  });
+})();
+
+// Copy text to the clipboard and show "Copied!" on the button (label = the element holding its text)
+function copyText(text, btn, label) {
   const markCopied = () => {
     btn.classList.add('copied');
     label.textContent = 'Copied!';
@@ -3147,6 +3520,11 @@ function copyCloneUrl() {
     markCopied();
   }
 }
+
+function copyCloneUrl() {
+  copyText(document.getElementById('clone-url').dataset.url, document.getElementById('copy-btn'), document.getElementById('copy-label'));
+}
+document.querySelectorAll('[data-copy]').forEach(btn => btn.addEventListener('click', () => copyText(btn.dataset.copy, btn, btn)));
 </script>
 <script>
 // Keep --header-h in sync with the sticky header's real height (used for scroll offsets).
