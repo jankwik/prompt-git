@@ -1214,7 +1214,7 @@ function renderMarkdown(string $md): string {
     $inline = static function (string $text): string {
         $inlineCodes = [];
         $text = preg_replace_callback('/`([^`\n]+)`/', static function ($m) use (&$inlineCodes) {
-            $key = '%%INLINECODE_' . count($inlineCodes) . '%%';
+            $key = '%%INLINECODE' . count($inlineCodes) . '%%'; // no underscore: it would be read as emphasis
             $inlineCodes[$key] = '<code>' . h($m[1]) . '</code>';
             return $key;
         }, $text);
@@ -1248,6 +1248,8 @@ function renderMarkdown(string $md): string {
     $html = [];
     $count = count($lines);
     $i = 0;
+    $indentRe = '/^(?: {4}| {0,3}\t)/'; // one level of code indentation
+    $inList = false; // after a list, indented lines belong to its last item and are not code
 
     while ($i < $count) {
         $line = $lines[$i];
@@ -1255,6 +1257,24 @@ function renderMarkdown(string $md): string {
 
         if ($trimmed === '') {
             $i++;
+            continue;
+        }
+
+        if (!preg_match('/^[ \t]/', $line)) {
+            $inList = false;
+        }
+
+        // Indented code block; blank lines inside it are kept
+        if (!$inList && preg_match($indentRe, $line)) {
+            $codeLines = [];
+            while ($i < $count && (trim($lines[$i]) === '' || preg_match($indentRe, $lines[$i]))) {
+                $codeLines[] = preg_replace($indentRe, '', $lines[$i]);
+                $i++;
+            }
+            while (trim(end($codeLines)) === '') {
+                array_pop($codeLines);
+            }
+            $html[] = '<pre><code>' . h(implode("\n", $codeLines)) . '</code></pre>';
             continue;
         }
 
@@ -1321,6 +1341,7 @@ function renderMarkdown(string $md): string {
                 $i++;
             }
             $html[] = '<ul>' . implode('', $items) . '</ul>';
+            $inList = true;
             continue;
         }
 
@@ -1331,6 +1352,7 @@ function renderMarkdown(string $md): string {
                 $i++;
             }
             $html[] = '<ol>' . implode('', $items) . '</ol>';
+            $inList = true;
             continue;
         }
 
@@ -1338,11 +1360,12 @@ function renderMarkdown(string $md): string {
         while ($i < $count) {
             $cur = $lines[$i];
             $curTrim = trim($cur);
-            if (
+            // Always take the first line: no rule above wanted it (e.g. an indented "# comment"), so stopping here would loop forever
+            if ($paraLines !== [] && (
                 $curTrim === '' ||
                 isset($codeBlocks[$curTrim]) ||
-                preg_match('/^(#{1,6}\s|[-*+]\s|\d+\.\s|>\s?|(\*{3,}|-{3,}|_{3,})$)/', $curTrim)
-            ) {
+                (($inList || !preg_match($indentRe, $cur)) && preg_match('/^(#{1,6}\s|[-*+]\s|\d+\.\s|>\s?|(\*{3,}|-{3,}|_{3,})$)/', $curTrim))
+            )) {
                 break;
             }
             $paraLines[] = $cur;
@@ -1627,7 +1650,7 @@ $flashMessage = (string) ($_SESSION['flash'] ?? '');
 $flashError = false;
 unset($_SESSION['flash']);
 
-// Handle POST actions: create_group | rename_group | create_repo | update_description | add_files
+// Handle POST actions: create_group | rename_group | create_repo | rename_repo | update_description | add_files
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $csrf = (string) ($_POST['csrf_token'] ?? '');
     $postAction = (string) ($_POST['action'] ?? '');
@@ -1732,6 +1755,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     header('Location: ?' . http_build_query(['r' => $createdKey]), true, 303);
                     exit;
                 }
+            }
+        }
+    } elseif ($postAction === 'rename_repo') {
+        $targetRepoKey = normalizeRepoKey((string) ($_POST['repo'] ?? ''));
+        $newName = trim((string) ($_POST['new_name'] ?? ''));
+        $oldName = $repos[$targetRepoKey]['name'] ?? '';
+        // Keep the .git ending if the repository has one (it may be left out in the form)
+        if ($newName !== '' && str_ends_with(strtolower($oldName), '.git') && !str_ends_with(strtolower($newName), '.git')) {
+            $newName .= '.git';
+        }
+
+        if ($oldName === '') {
+            $flashMessage = 'Repository not found.';
+            $flashError = true;
+        } elseif ($newName === $oldName) {
+            $flashMessage = 'The new name is the same as the old one.';
+            $flashError = true;
+        } elseif (!isSafeSegment($newName) || strtolower($newName) === '.git') {
+            $flashMessage = 'Invalid repository name. Use only letters, numbers, dots, underscores, or hyphens.';
+            $flashError = true;
+        } else {
+            $oldPath = $repos[$targetRepoKey]['path'];
+            $newPath = dirname($oldPath) . '/' . $newName;
+            // On a case-insensitive filesystem a pure case change finds the repository itself; that is allowed
+            if (file_exists($newPath) && fileinode($newPath) !== fileinode($oldPath)) {
+                $flashMessage = 'A repository or item named "' . $newName . '" already exists in that location.';
+                $flashError = true;
+            } elseif (!@rename($oldPath, $newPath)) {
+                $flashMessage = 'Failed to rename repository "' . $oldName . '". Check permissions.';
+                $flashError = true;
+            } else {
+                $repos = getRepos($reposDir);
+                $flashMessage = 'Renamed repository "' . $oldName . '" to "' . $newName . '". Its clone URL has changed.';
             }
         }
     } elseif ($postAction === 'update_description') {
@@ -2798,11 +2854,11 @@ function shellWord(string $s): string {
   <?php endif; ?>
   <table data-sortable="repos">
     <thead>
-      <tr><th class="sel-col"><input type="checkbox" data-select-all="repoForm" title="Select all"></th><th data-sort-type="text">Repository</th><th data-sort-type="text">Description</th><th style="width:190px;" data-sort-type="date">Last Activity</th><th style="width:70px;">ZIP</th></tr>
+      <tr><th class="sel-col"><input type="checkbox" data-select-all="repoForm" title="Select all"></th><th data-sort-type="text">Repository</th><th data-sort-type="text">Description</th><th style="width:190px;" data-sort-type="date">Last Activity</th><th style="width:70px;">ZIP</th><th style="width:240px;">Rename</th></tr>
     </thead>
     <tbody>
       <?php if (empty($gRepos)): ?>
-        <tr data-fixed="top"><td colspan="5" class="muted">No repositories in this group yet.</td></tr>
+        <tr data-fixed="top"><td colspan="6" class="muted">No repositories in this group yet.</td></tr>
       <?php else: ?>
         <?php foreach ($gRepos as $r): ?>
           <tr>
@@ -2824,6 +2880,15 @@ function shellWord(string $s): string {
             </td>
             <td class="muted mono" data-sort="<?= $r['updated'] === 'Empty' ? '' : h($r['updated']) ?>"><?= h($r['updated']) ?></td>
             <td><?php if ($r['updated'] !== 'Empty'): ?><a href="<?= h(url(['r' => $r['key'], 'a' => 'zip'])) ?>" title="Download default branch as ZIP">ZIP ⤓</a><?php else: ?><span class="muted">—</span><?php endif; ?></td>
+            <td>
+              <form method="post" class="desc-form" onsubmit="return confirmRepoRename(this);">
+                <input type="hidden" name="csrf_token" value="<?= h((string) $_SESSION['csrf_token']) ?>">
+                <input type="hidden" name="action" value="rename_repo">
+                <input type="hidden" name="repo" value="<?= h($r['key']) ?>">
+                <input type="text" name="new_name" class="desc-input mono" value="<?= h($r['name']) ?>" aria-label="New name for <?= h($r['name']) ?>" required pattern="[A-Za-z0-9._\-]+" style="min-width:120px;">
+                <button type="submit" class="btn-save">Rename</button>
+              </form>
+            </td>
           </tr>
         <?php endforeach; ?>
       <?php endif; ?>
@@ -3366,6 +3431,14 @@ function confirmRename(form) {
   return confirm('Rename group "' + oldName + '" to "' + newName + '"?\n\nClone URLs for all repositories in this group will change, so existing clones need:\n  git remote set-url origin <new url>');
 }
 
+function confirmRepoRename(form) {
+  const oldName = form.repo.value.split('/').pop();
+  let newName = form.new_name.value.trim();
+  if (/\.git$/i.test(oldName) && !/\.git$/i.test(newName)) { newName += '.git'; }
+  if (newName === oldName) { return false; }
+  return confirm('Rename repository "' + oldName + '" to "' + newName + '"?\n\nIts clone URL will change, so existing clones need:\n  git remote set-url origin <new url>');
+}
+
 function setupSelection(formId) {
   const boxes = () => Array.from(document.querySelectorAll('input[type=checkbox][form="' + formId + '"]'));
   const all = document.querySelector('[data-select-all="' + formId + '"]');
@@ -3495,29 +3568,39 @@ document.querySelectorAll('.add-file').forEach(el => {
   });
 })();
 
-// Copy text to the clipboard and show "Copied!" on the button (label = the element holding its text)
+// Copy text to the clipboard and show "Copied!" or "Copy failed" on the button (label = the element holding its text).
+// execCommand goes first: navigator.clipboard can be blocked by the browser, or never answer.
 function copyText(text, btn, label) {
-  const markCopied = () => {
-    btn.classList.add('copied');
-    label.textContent = 'Copied!';
+  const show = (message, ok) => {
+    btn.classList.toggle('copied', ok);
+    label.textContent = message;
     setTimeout(() => {
       btn.classList.remove('copied');
       label.textContent = 'Copy';
     }, 1800);
   };
+  const failed = err => {
+    console.error('Copy failed:', err);
+    show('Copy failed', false);
+  };
 
-  if (navigator.clipboard && window.isSecureContext) {
-    navigator.clipboard.writeText(text).then(markCopied);
+  const tmp = document.createElement('textarea');
+  tmp.value = text;
+  tmp.style.position = 'fixed';
+  tmp.style.opacity = '0';
+  document.body.appendChild(tmp);
+  tmp.select();
+  let copied = false;
+  try { copied = document.execCommand('copy'); } catch (e) {}
+  document.body.removeChild(tmp);
+  btn.focus({ preventScroll: true });
+
+  if (copied) {
+    show('Copied!', true);
+  } else if (navigator.clipboard) {
+    navigator.clipboard.writeText(text).then(() => show('Copied!', true), failed);
   } else {
-    const tmp = document.createElement('textarea');
-    tmp.value = text;
-    tmp.style.position = 'fixed';
-    tmp.style.opacity = '0';
-    document.body.appendChild(tmp);
-    tmp.select();
-    document.execCommand('copy');
-    document.body.removeChild(tmp);
-    markCopied();
+    failed('no clipboard access');
   }
 }
 
